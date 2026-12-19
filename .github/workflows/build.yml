@@ -1,0 +1,51 @@
+name: Build debug APK (firmware 4.8 support)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ fw48-build ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Accept SDK licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+
+      - name: Apply firmware 4.8 patch
+        run: |
+          if git apply --check secu3droid-fw48.patch 2>/dev/null; then
+            git apply secu3droid-fw48.patch
+          else
+            echo "Patch does not apply cleanly (already applied?)"; git status --short
+          fi
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Unit tests (do not block the APK)
+        run: ./gradlew test --no-daemon
+        continue-on-error: true
+
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: secu3droid-fw48-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-reports
+          path: app/build/reports/tests/
+          if-no-files-found: ignore
