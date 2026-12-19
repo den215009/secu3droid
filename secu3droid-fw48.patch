@@ -1,0 +1,771 @@
+diff --git a/app/src/main/java/org/secu3/android/connection/BtConnection.kt b/app/src/main/java/org/secu3/android/connection/BtConnection.kt
+index 82312c03..120135d9 100644
+--- a/app/src/main/java/org/secu3/android/connection/BtConnection.kt
++++ b/app/src/main/java/org/secu3/android/connection/BtConnection.kt
+@@ -157,7 +157,7 @@ class BtConnection @Inject constructor(
+ 
+     private suspend fun readSocket(job: Job, socket: BluetoothSocket) {
+         if (!isCurrentEndpoint(socket) || !isCurrent(job)) return
+-        val receiver = PacketReceiver()
++        val receiver = PacketReceiver(::onLegacyProtocolDetected)
+         val input = socket.inputStream.buffered()
+         while (isCurrentEndpoint(socket) && isCurrent(job)) {
+             val packet = receiver.readNext(input)
+diff --git a/app/src/main/java/org/secu3/android/connection/Connection.kt b/app/src/main/java/org/secu3/android/connection/Connection.kt
+index 1237e131..87258016 100644
+--- a/app/src/main/java/org/secu3/android/connection/Connection.kt
++++ b/app/src/main/java/org/secu3/android/connection/Connection.kt
+@@ -30,6 +30,7 @@ abstract class Connection<E : Any> {
+         protected set
+     @Volatile private var currentFuelFlowPulsesPerLitre: Int? = null
+     private var firmware: FirmwareInfoPacket? = null
++    @Volatile private var legacyProtocol = false
+     private var incomingPackets: Channel<RawPacket>? = null
+     private val _packets = MutableSharedFlow<InputPacket>()
+     val receivedPacketFlow: Flow<InputPacket> = _packets.asSharedFlow()
+@@ -108,6 +109,7 @@ abstract class Connection<E : Any> {
+     protected fun invalidateAttempt(job: Job, state: ConnectionState, end: ConnectionEvent.End? = null): E? = synchronized(connectionLock) {
+         if (!isCurrent(job)) return null
+         firmware = null
++        legacyProtocol = false
+         val target = detachCurrentEndpoint()
+         publishState(job, state, end)
+         if (end == ConnectionEvent.End.STOPPED) isRunning = false
+@@ -121,7 +123,7 @@ abstract class Connection<E : Any> {
+     }
+ 
+     internal suspend fun receivePacket(job: Job, raw: RawPacket) {
+-        val packet = raw.parse(currentFuelFlowPulsesPerLitre) ?: return
++        val packet = raw.parse(currentFuelFlowPulsesPerLitre, legacyProtocol) ?: return
+         if (packet is FirmwareInfoPacket) {
+             synchronized(connectionLock) {
+                 firmware = packet
+@@ -135,6 +137,11 @@ abstract class Connection<E : Any> {
+         if (currentConnectionState == Connected) publishState(job, Connected)
+     }
+ 
++    /** Called by a transport's receiver once it recognises firmware 4.8 (no packet checksums). */
++    protected fun onLegacyProtocolDetected() {
++        legacyProtocol = true
++    }
++
+     protected fun requestFirmware() = sendData(ChangeModePacket.getPacket(Task.Secu3ReadFirmwareInfo))
+ 
+     open fun stopConnection() {
+@@ -148,6 +155,7 @@ abstract class Connection<E : Any> {
+             incomingPackets?.cancel()
+             incomingPackets = null
+             firmware = null
++            legacyProtocol = false
+             currentConnectionState = Disconnected
+             if (wasRunning) enqueueEventLocked(ConnectionEvent(Disconnected, end = ConnectionEvent.End.STOPPED))
+         }
+@@ -218,9 +226,13 @@ abstract class Connection<E : Any> {
+ 
+     private fun encode(packet: OutputPacket): ByteArray {
+         val frame = intArrayOf(OUTPUT_PACKET_SYMBOL) + packet.pack()
+-        val checksum = PacketReceiver.calculateChecksum(frame.copyOfRange(2, frame.size))
+-        val checksummed = frame + checksum[1] + checksum[0]
+-        return (PacketReceiver.escapeTx(checksummed) + END_PACKET_SYMBOL)
++        val framed = if (legacyProtocol) {
++            frame
++        } else {
++            val checksum = PacketReceiver.calculateChecksum(frame.copyOfRange(2, frame.size))
++            frame + checksum[1] + checksum[0]
++        }
++        return (PacketReceiver.escapeTx(framed) + END_PACKET_SYMBOL)
+             .map { it.toByte() }
+             .toByteArray()
+     }
+diff --git a/app/src/main/java/org/secu3/android/connection/PacketReceiver.kt b/app/src/main/java/org/secu3/android/connection/PacketReceiver.kt
+index 6d3a184b..20d43165 100644
+--- a/app/src/main/java/org/secu3/android/connection/PacketReceiver.kt
++++ b/app/src/main/java/org/secu3/android/connection/PacketReceiver.kt
+@@ -4,10 +4,18 @@ import java.io.EOFException
+ import java.io.InputStream
+ 
+ /** One instance belongs to one transport read loop; receive boundaries need not match packets. */
+-internal class PacketReceiver {
++internal class PacketReceiver(private val onLegacyDetected: () -> Unit = {}) {
+     private val buffer = IntArray(2 + (MAX_PACKET_SIZE - 2) * 2)
+     private var size = -1
+ 
++    /**
++     * Firmware 4.8 sends no checksum. It is detected once, from its firmware-info frame (the only frame whose
++     * length differs unambiguously), and from then on frames are accepted without a checksum.
++     */
++    @Volatile
++    var isLegacy: Boolean = false
++        private set
++
+     fun readNext(input: InputStream): IntArray {
+         while (true) {
+             val byte = input.read()
+@@ -58,14 +66,30 @@ internal class PacketReceiver {
+             } else byte
+         }
+         if (write < 4) return null
++        if (isLegacy) return withPlaceholderChecksum(write)
+         val crc = calculateChecksum(buffer.copyOfRange(2, write - 2))
+-        if (buffer[write - 2] != crc[1] || buffer[write - 1] != crc[0]) return null
++        if (buffer[write - 2] != crc[1] || buffer[write - 1] != crc[0]) {
++            if (!isLegacyFirmwareInfo(write)) return null
++            isLegacy = true
++            onLegacyDetected()
++            return withPlaceholderChecksum(write)
++        }
+         return buffer.copyOf(write)
+     }
+ 
++    private fun isLegacyFirmwareInfo(frameSize: Int): Boolean =
++        buffer[1] == LEGACY_FIRMWARE_INFO_DESCRIPTOR && frameSize == 2 + LEGACY_FIRMWARE_INFO_PAYLOAD_SIZE
++
++    /** Downstream code strips two trailing checksum bytes, so legacy frames get two unused ones. */
++    private fun withPlaceholderChecksum(frameSize: Int): IntArray = buffer.copyOf(frameSize) + intArrayOf(0, 0)
++
+     companion object {
+         const val MAX_PACKET_SIZE = 250
+ 
++        // Firmware 4.8 info payload: 48-byte signature + 4-byte options + 1-byte version.
++        private const val LEGACY_FIRMWARE_INFO_DESCRIPTOR = 'y'.code
++        private const val LEGACY_FIRMWARE_INFO_PAYLOAD_SIZE = 48 + 4 + 1
++
+         /** Header/descriptor are literal; all following bytes include the checksum, but no CR. */
+         fun escapeTx(packet: IntArray): IntArray {
+             val escaped = ArrayList<Int>(packet.size)
+diff --git a/app/src/main/java/org/secu3/android/connection/UsbConnection.kt b/app/src/main/java/org/secu3/android/connection/UsbConnection.kt
+index ede68682..b872f6e7 100644
+--- a/app/src/main/java/org/secu3/android/connection/UsbConnection.kt
++++ b/app/src/main/java/org/secu3/android/connection/UsbConnection.kt
+@@ -150,7 +150,7 @@ open class UsbConnection @Inject constructor(
+     }
+ 
+     private suspend fun readPort(job: Job, port: UsbSerialPort) {
+-        val receiver = PacketReceiver()
++        val receiver = PacketReceiver(::onLegacyProtocolDetected)
+         var lastPacketAt = SystemClock.elapsedRealtime()
+         val buffer = ByteArray(PacketReceiver.MAX_PACKET_SIZE)
+         while (isCurrent(job) && isCurrentEndpoint(port)) {
+diff --git a/app/src/main/java/org/secu3/android/models/RawPacket.kt b/app/src/main/java/org/secu3/android/models/RawPacket.kt
+index d76c3d73..348dd563 100644
+--- a/app/src/main/java/org/secu3/android/models/RawPacket.kt
++++ b/app/src/main/java/org/secu3/android/models/RawPacket.kt
+@@ -27,6 +27,7 @@ package org.secu3.android.models
+ 
+ import org.secu3.android.models.packets.input.AdcRawDatPacket
+ import org.secu3.android.models.packets.base.InputPacket
++import org.secu3.android.models.packets.base.Secu3Packet
+ import org.secu3.android.models.packets.input.CheckEngineErrorsPacket
+ import org.secu3.android.models.packets.out.CheckEngineSavedErrorsPacket
+ import org.secu3.android.models.packets.input.DiagInputPacket
+@@ -59,7 +60,7 @@ import org.secu3.android.models.packets.out.params.UniOutParamPacket
+ 
+ data class RawPacket(val data: IntArray) {
+ 
+-    fun parse(fuelFlowPulsesPerLitre: Int? = 16_000): InputPacket? {
++    fun parse(fuelFlowPulsesPerLitre: Int? = 16_000, legacy: Boolean = false): InputPacket? {
+         if (data.size < 4 || data[0] != '@'.code || data.any { it !in 0..0xFF }) return null
+ 
+         return try {
+@@ -101,7 +102,7 @@ data class RawPacket(val data: IntArray) {
+                 OpCompNc.DESCRIPTOR -> OpCompNc()
+ 
+                 else -> null
+-            }?.parse(data.copyOf(data.size - 2))
++            }?.also { (it as? Secu3Packet)?.legacy48 = legacy }?.parse(data.copyOf(data.size - 2))
+         } catch (e: IllegalArgumentException) {
+             e.printStackTrace()
+             null
+diff --git a/app/src/main/java/org/secu3/android/models/packets/base/Secu3Packet.kt b/app/src/main/java/org/secu3/android/models/packets/base/Secu3Packet.kt
+index 44a835c9..a9f27fb3 100644
+--- a/app/src/main/java/org/secu3/android/models/packets/base/Secu3Packet.kt
++++ b/app/src/main/java/org/secu3/android/models/packets/base/Secu3Packet.kt
+@@ -28,6 +28,12 @@ abstract class Secu3Packet {
+ 
+     protected var currentIndex = 2  // ignores @ and ! and descriptor
+ 
++    /**
++     * True for SECU-3 firmware 4.8: binary UART without packet checksums and with shorter
++     * (prefix-compatible) parameter layouts. Set by the connection layer before parsing/packing.
++     */
++    var legacy48: Boolean = false
++
+     protected var unhandledParams: IntArray = intArrayOf()
+         private set
+ 
+diff --git a/app/src/main/java/org/secu3/android/models/packets/input/CheckEngineErrorsPacket.kt b/app/src/main/java/org/secu3/android/models/packets/input/CheckEngineErrorsPacket.kt
+index aec28508..65c64fc6 100644
+--- a/app/src/main/java/org/secu3/android/models/packets/input/CheckEngineErrorsPacket.kt
++++ b/app/src/main/java/org/secu3/android/models/packets/input/CheckEngineErrorsPacket.kt
+@@ -39,6 +39,11 @@ data class CheckEngineErrorsPacket(
+     }
+ 
+     override fun parse(data: IntArray): InputPacket {
++        if (legacy48) {
++            require(data.size == 4) { "Check-engine errors packet must contain exactly 2 payload bytes" }
++            errors = data.get2Bytes()
++            return this
++        }
+         require(data.size == 6) { "Check-engine errors packet must contain exactly 4 payload bytes" }
+         errors = data.get4Bytes()
+ 
+diff --git a/app/src/main/java/org/secu3/android/models/packets/input/FirmwareInfoPacket.kt b/app/src/main/java/org/secu3/android/models/packets/input/FirmwareInfoPacket.kt
+index 47273a35..2f05b695 100644
+--- a/app/src/main/java/org/secu3/android/models/packets/input/FirmwareInfoPacket.kt
++++ b/app/src/main/java/org/secu3/android/models/packets/input/FirmwareInfoPacket.kt
+@@ -126,7 +126,13 @@ data class FirmwareInfoPacket(
+ 
+ 
+     override fun parse(data: IntArray): InputPacket {
+-        tag = data.getString(FIRMWARE_INFO_SIZE).toByteArray(StandardCharsets.ISO_8859_1).toString(Charset.forName("IBM866"))
++        // 4.8 firmware sends a 48-byte signature, later firmware a 52-byte one; options (4) and version (1) follow.
++        val tagSize = if (data.size - currentIndex - TRAILER_SIZE == LEGACY_FIRMWARE_INFO_SIZE) {
++            LEGACY_FIRMWARE_INFO_SIZE
++        } else {
++            FIRMWARE_INFO_SIZE
++        }
++        tag = data.getString(tagSize).toByteArray(StandardCharsets.ISO_8859_1).toString(Charset.forName("IBM866"))
+         options = data.get4Bytes()
+         val ver = data.get1Byte();
+         version[0] = ver.and(0x0F)  // minor
+@@ -140,6 +146,8 @@ data class FirmwareInfoPacket(
+         internal const val DESCRIPTOR = 'y'
+ 
+         private const val FIRMWARE_INFO_SIZE = 52
++        private const val LEGACY_FIRMWARE_INFO_SIZE = 48
++        private const val TRAILER_SIZE = 4 + 1
+ 
+ 
+         private const val COPT_OBD_SUPPORT = 0
+diff --git a/app/src/main/java/org/secu3/android/models/packets/input/SensorsPacket.kt b/app/src/main/java/org/secu3/android/models/packets/input/SensorsPacket.kt
+index 04809715..83179363 100644
+--- a/app/src/main/java/org/secu3/android/models/packets/input/SensorsPacket.kt
++++ b/app/src/main/java/org/secu3/android/models/packets/input/SensorsPacket.kt
+@@ -298,12 +298,12 @@ data class SensorsPacket(
+ 
+         sensorsFlags = data.get2Bytes()
+ 
+-        tps = data.get2Bytes().toFloat() / TPS_MULTIPLIER
++        tps = if (legacy48) data.get1Byte().toFloat() / 2f else data.get2Bytes().toFloat() / TPS_MULTIPLIER
+ 
+         addI1 = data.get2Bytes().toFloat() * ADC_DISCRETE
+         addI2 = data.get2Bytes().toFloat() * ADC_DISCRETE
+ 
+-        ecuErrors = data.get4Bytes()
++        ecuErrors = if (legacy48) data.get2Bytes() else data.get4Bytes()
+         chokePosition = data.get1Byte().toFloat() / CHOKE_MULTIPLIER
+         gasDosePosition = data.get1Byte().toFloat() / GAS_DOSE_MULTIPLIER
+ 
+@@ -415,6 +415,8 @@ data class SensorsPacket(
+             rigidArg = it.div(256.0f)
+         }
+ 
++        if (legacy48) return this   // firmware 4.8 packet ends here
++
+         //Gas reducer's temperature
+         grts = data.get2Bytes().toShort().toFloat().div(TEMPERATURE_MULTIPLIER).coerceIn(-99.9f, 999.0f)           // gas reducer's temperature
+ 
+diff --git a/app/src/main/java/org/secu3/android/models/packets/out/CheckEngineSavedErrorsPacket.kt b/app/src/main/java/org/secu3/android/models/packets/out/CheckEngineSavedErrorsPacket.kt
+index 7a9ade78..8b51f354 100644
+--- a/app/src/main/java/org/secu3/android/models/packets/out/CheckEngineSavedErrorsPacket.kt
++++ b/app/src/main/java/org/secu3/android/models/packets/out/CheckEngineSavedErrorsPacket.kt
+@@ -40,10 +40,15 @@ data class CheckEngineSavedErrorsPacket(
+     }
+ 
+     override fun pack(): IntArray {
+-        return intArrayOf(DESCRIPTOR.code) + errors.write4Bytes()
++        return intArrayOf(DESCRIPTOR.code) + if (legacy48) errors.write2Bytes() else errors.write4Bytes()
+     }
+ 
+     override fun parse(data: IntArray): InputPacket {
++        if (legacy48) {
++            require(data.size == 4) { "Saved check-engine errors packet must contain exactly 2 payload bytes" }
++            errors = data.get2Bytes()
++            return this
++        }
+         require(data.size == 6) { "Saved check-engine errors packet must contain exactly 4 payload bytes" }
+         errors = data.get4Bytes()
+ 
+diff --git a/app/src/main/java/org/secu3/android/models/packets/out/params/AdcCorrectionsParamPacket.kt b/app/src/main/java/org/secu3/android/models/packets/out/params/AdcCorrectionsParamPacket.kt
+index 01b5fc74..133df55e 100644
+--- a/app/src/main/java/org/secu3/android/models/packets/out/params/AdcCorrectionsParamPacket.kt
++++ b/app/src/main/java/org/secu3/android/models/packets/out/params/AdcCorrectionsParamPacket.kt
+@@ -135,9 +135,9 @@ data class AdcCorrectionsParamPacket(
+             DESCRIPTOR.code
+         )
+ 
+-        data += adcFlags
++        if (!legacy48) data += adcFlags
+ 
+-        adcChannels().forEachIndexed { index, (factor, correction) ->
++        adcChannels().take(if (legacy48) LEGACY_CHANNELS else 12).forEachIndexed { index, (factor, correction) ->
+             val factorWord = factor.times(FACTOR_DIVIDER).roundToInt()
+             if (parsedFactorWords?.getOrNull(index)?.let { it != factorWord } == true) editedChannels[index] = true
+             data += factorWord.write2Bytes()
+@@ -159,9 +159,9 @@ data class AdcCorrectionsParamPacket(
+     }
+ 
+     override fun parse(data: IntArray): InputPacket {
+-        adcFlags = data.get1Byte()
++        adcFlags = if (legacy48) 0 else data.get1Byte()
+ 
+-        val channels = List(12) {
++        val channels = List(if (legacy48) LEGACY_CHANNELS else 12) {
+             val factorWord = data.get2Bytes()
+             val correctionWord = data.get4Bytes()
+             factorWord.toFloat() / FACTOR_DIVIDER to correctionWord
+@@ -227,6 +227,7 @@ data class AdcCorrectionsParamPacket(
+         internal const val DESCRIPTOR = 'r'
+ 
+         private const val FACTOR_DIVIDER = 16384
++        private const val LEGACY_CHANNELS = 8   // firmware 4.8 corrects 8 ADC channels
+         private const val ADC_DISCRETE = 0.0025f
+     }
+ }
+diff --git a/app/src/main/java/org/secu3/android/models/packets/out/params/AnglesParamPacket.kt b/app/src/main/java/org/secu3/android/models/packets/out/params/AnglesParamPacket.kt
+index 661c0546..3ef77004 100644
+--- a/app/src/main/java/org/secu3/android/models/packets/out/params/AnglesParamPacket.kt
++++ b/app/src/main/java/org/secu3/android/models/packets/out/params/AnglesParamPacket.kt
+@@ -63,6 +63,7 @@ data class AnglesParamPacket(
+         angleDecSpeed = data.get2Bytes().toShort().toFloat() / ANGLE_DIVIDER
+         angleIncSpeed = data.get2Bytes().toShort().toFloat() / ANGLE_DIVIDER
+         zeroAdvAngle = data.get1Byte()
++        if (legacy48) return this
+         igntimFlags = data.get1Byte()
+         shift_ingtim = data.get2BytesSigned().toFloat() / ANGLE_DIVIDER
+ 
+@@ -82,6 +83,7 @@ data class AnglesParamPacket(
+         data += angleDecSpeed.times(ANGLE_DIVIDER).protocolRoundToInt().write2Bytes()
+         data += angleIncSpeed.times(ANGLE_DIVIDER).protocolRoundToInt().write2Bytes()
+         data += zeroAdvAngle
++        if (legacy48) return data
+         data += igntimFlags
+         data += shift_ingtim.times(ANGLE_DIVIDER).protocolRoundToInt().write2Bytes()
+ 
+diff --git a/app/src/main/java/org/secu3/android/models/packets/out/params/CarburParamPacket.kt b/app/src/main/java/org/secu3/android/models/packets/out/params/CarburParamPacket.kt
+index e5343fdb..863113c3 100644
+--- a/app/src/main/java/org/secu3/android/models/packets/out/params/CarburParamPacket.kt
++++ b/app/src/main/java/org/secu3/android/models/packets/out/params/CarburParamPacket.kt
+@@ -59,11 +59,16 @@ data class CarburParamPacket(
+         data += ieLotG.write2Bytes()
+         data += ieHitG.write2Bytes()
+         data += shutoffDelay.times(100).roundToInt()
+-        data += tpsThreshold.times(TPS_MULTIPLIER).roundToInt().write2Bytes()
++        if (legacy48) {
++            data += tpsThreshold.times(2f).roundToInt().coerceIn(0, 255)
++        } else {
++            data += tpsThreshold.times(TPS_MULTIPLIER).roundToInt().write2Bytes()
++        }
+         data += fuelcutMapThrd.times(MAP_MULTIPLIER).roundToInt().write2Bytes()
+         data += fuelcutCtsThrd.times(TEMPERATURE_MULTIPLIER).protocolRoundToInt().write2Bytes()
+         data += revlimLot.write2Bytes()
+         data += revlimHit.write2Bytes()
++        if (legacy48) return data
+ 
+         data += fuelcut_uni
+         data += igncut_uni
+@@ -81,11 +86,12 @@ data class CarburParamPacket(
+         ieLotG = data.get2Bytes()
+         ieHitG = data.get2Bytes()
+         shutoffDelay = data.get1Byte().toFloat() / 100
+-        tpsThreshold = data.get2Bytes().toFloat() / TPS_MULTIPLIER
++        tpsThreshold = if (legacy48) data.get1Byte().toFloat() / 2f else data.get2Bytes().toFloat() / TPS_MULTIPLIER
+         fuelcutMapThrd = data.get2Bytes().toFloat() / MAP_MULTIPLIER
+         fuelcutCtsThrd = data.get2BytesSigned().toFloat() / TEMPERATURE_MULTIPLIER
+         revlimLot = data.get2Bytes()
+         revlimHit = data.get2Bytes()
++        if (legacy48) return this
+ 
+         fuelcut_uni = data.get1Byte()
+         igncut_uni = data.get1Byte()
+diff --git a/app/src/main/java/org/secu3/android/models/packets/out/params/CkpsParamPacket.kt b/app/src/main/java/org/secu3/android/models/packets/out/params/CkpsParamPacket.kt
+index 9f3a5826..d22b9a0f 100644
+--- a/app/src/main/java/org/secu3/android/models/packets/out/params/CkpsParamPacket.kt
++++ b/app/src/main/java/org/secu3/android/models/packets/out/params/CkpsParamPacket.kt
+@@ -96,6 +96,7 @@ data class CkpsParamPacket(
+ 
+         data += hallWndWidth.times(ANGLE_DIVIDER).protocolRoundToInt().write2Bytes()
+         data += hallDegreesBtdc.times(ANGLE_DIVIDER).protocolRoundToInt().write2Bytes()
++        if (legacy48) return data
+         data += mttf.times(256.0f).roundToInt().write2Bytes()
+ 
+         data += unhandledParams
+@@ -112,6 +113,7 @@ data class CkpsParamPacket(
+         hallFlags = data.get1Byte()
+         hallWndWidth = data.get2BytesSigned().toFloat() / ANGLE_DIVIDER
+         hallDegreesBtdc = data.get2BytesSigned().toFloat() / ANGLE_DIVIDER
++        if (legacy48) return this
+         mttf = data.get2Bytes().toFloat() / 256.0f
+ 
+         data.setUnhandledParams()
+diff --git a/app/src/main/java/org/secu3/android/models/packets/out/params/FunSetParamPacket.kt b/app/src/main/java/org/secu3/android/models/packets/out/params/FunSetParamPacket.kt
+index 8af62617..09fb3f77 100644
+--- a/app/src/main/java/org/secu3/android/models/packets/out/params/FunSetParamPacket.kt
++++ b/app/src/main/java/org/secu3/android/models/packets/out/params/FunSetParamPacket.kt
+@@ -118,6 +118,7 @@ data class FunSetParamPacket(
+         data += loadSrcCfg
+         data += mapselUni
+         data += barocorrType
++        if (legacy48) return data
+         data += funcFlags
+ 
+         data += ve2MapFunc
+@@ -175,6 +176,7 @@ data class FunSetParamPacket(
+         loadSrcCfg = data.get1Byte()
+         mapselUni = data.get1Byte()
+         barocorrType = data.get1Byte()
++        if (legacy48) return this
+         funcFlags = data.get1Byte()
+ 
+         ve2MapFunc = data.get1Byte()
+diff --git a/app/src/main/java/org/secu3/android/models/packets/out/params/IdlingParamPacket.kt b/app/src/main/java/org/secu3/android/models/packets/out/params/IdlingParamPacket.kt
+index 65ff21cc..ef0bf1ef 100644
+--- a/app/src/main/java/org/secu3/android/models/packets/out/params/IdlingParamPacket.kt
++++ b/app/src/main/java/org/secu3/android/models/packets/out/params/IdlingParamPacket.kt
+@@ -119,16 +119,24 @@ data class IdlingParamPacket(
+         idlregTurnOnTemp = data.get2BytesSigned().toFloat() / TEMPERATURE_MULTIPLIER
+         idlToRunAdd = data.get1Byte().toFloat() / 2.0f
+         rpmOnRunAdd = data.get1Byte() * 10
+-        idlRegP0 = data.get2Bytes().toFloat() / 256
+-        idlRegP1 = data.get2Bytes().toFloat() / 256
+-        idlRegI0 = data.get2Bytes().toFloat() / 256
+-        idlRegI1 = data.get2Bytes().toFloat() / 256
++        if (legacy48) {
++            idlRegP0 = data.get2Bytes().toFloat() / 256
++            idlRegI0 = data.get2Bytes().toFloat() / 256
++            idlRegP1 = idlRegP0
++            idlRegI1 = idlRegI0
++        } else {
++            idlRegP0 = data.get2Bytes().toFloat() / 256
++            idlRegP1 = data.get2Bytes().toFloat() / 256
++            idlRegI0 = data.get2Bytes().toFloat() / 256
++            idlRegI1 = data.get2Bytes().toFloat() / 256
++        }
+         coefThrd1 = data.get1Byte().toFloat().div(128).plus(1.0f)
+         coefThrd2 = data.get1Byte().toFloat().div(128).plus(1.0f)
+         integratorRpmLim = data.get1Byte().times(10)
+         mapValue = data.get2Bytes().toFloat() / MAP_MULTIPLIER
+         iacMinPos = data.get1Byte().toFloat() / 2
+         iacMaxPos = data.get1Byte().toFloat() / 2
++        if (legacy48) return this
+         iacRegDb = data.get2Bytes()
+         idlRegD = data.get2Bytes().toFloat() / 256
+ 
+@@ -155,15 +163,16 @@ data class IdlingParamPacket(
+         data += idlToRunAdd.times(2.0f).roundToInt()
+         data += rpmOnRunAdd.div(10f).protocolRoundToInt()
+         data += idlRegP0.times(256).roundToInt().write2Bytes()
+-        data += idlRegP1.times(256).roundToInt().write2Bytes()
++        if (!legacy48) data += idlRegP1.times(256).roundToInt().write2Bytes()
+         data += idlRegI0.times(256).roundToInt().write2Bytes()
+-        data += idlRegI1.times(256).roundToInt().write2Bytes()
++        if (!legacy48) data += idlRegI1.times(256).roundToInt().write2Bytes()
+         data += coefThrd1.minus(1.0f).times(128).roundToInt()
+         data += coefThrd2.minus(1.0f).times(128).roundToInt()
+         data += integratorRpmLim.div(10f).protocolRoundToInt()
+         data += mapValue.times(MAP_MULTIPLIER).roundToInt().write2Bytes()
+         data += iacMinPos.times(2).roundToInt()
+         data += iacMaxPos.times(2).roundToInt()
++        if (legacy48) return data
+         data += iacRegDb.write2Bytes()
+         data += idlRegD.times(256).roundToInt().write2Bytes()
+ 
+diff --git a/app/src/main/java/org/secu3/android/models/packets/out/params/KnockParamPacket.kt b/app/src/main/java/org/secu3/android/models/packets/out/params/KnockParamPacket.kt
+index 3d76bfdf..3780551d 100644
+--- a/app/src/main/java/org/secu3/android/models/packets/out/params/KnockParamPacket.kt
++++ b/app/src/main/java/org/secu3/android/models/packets/out/params/KnockParamPacket.kt
+@@ -77,6 +77,7 @@ data class KnockParamPacket(
+         data += threshold.times(VOLTAGE_MULTIPLIER).roundToInt().write2Bytes()
+ 
+         data += recoveryDelay
++        if (legacy48) return data
+ 
+         data += selectedChanels
+         data += knkctlThrd.times(TEMPERATURE_MULTIPLIER).protocolRoundToInt().write2Bytes()
+@@ -98,6 +99,7 @@ data class KnockParamPacket(
+         maxRetard = data.get2BytesSigned().toFloat() / ANGLE_DIVIDER
+         threshold = data.get2Bytes().toFloat() / VOLTAGE_MULTIPLIER
+         recoveryDelay = data.get1Byte()
++        if (legacy48) return this
+         selectedChanels = data.get1Byte()
+         knkctlThrd = data.get2BytesSigned().toFloat() / TEMPERATURE_MULTIPLIER
+ 
+diff --git a/app/src/main/java/org/secu3/android/models/packets/out/params/MiscellaneousParamPacket.kt b/app/src/main/java/org/secu3/android/models/packets/out/params/MiscellaneousParamPacket.kt
+index e27d92ba..0d9ac94b 100644
+--- a/app/src/main/java/org/secu3/android/models/packets/out/params/MiscellaneousParamPacket.kt
++++ b/app/src/main/java/org/secu3/android/models/packets/out/params/MiscellaneousParamPacket.kt
+@@ -79,6 +79,12 @@ data class MiscellaneousParamPacket(
+             flpmpFlags = flpmpFlags.setBitValue(value, 2)
+         }
+ 
++    // Firmware 4.8 stores these in teeth/raw words; they are kept as received and sent back unchanged.
++    private var legacyHopStartCogs = 0
++    private var legacyHopDuratCogs = 0
++    private var legacyEvapAfbegin = 0
++    private var legacyEvapAfslope = 0
++
+     override fun pack(): IntArray {
+         var data = intArrayOf(DESCRIPTOR.code)
+ 
+@@ -86,6 +92,15 @@ data class MiscellaneousParamPacket(
+         data += uartPeriodTms.div(10)
+         data += ignCutoff
+         data += ignCutoffThrd.write2Bytes()
++        if (legacy48) {
++            data += legacyHopStartCogs
++            data += legacyHopDuratCogs
++            data += flpmpFlags
++            data += legacyEvapAfbegin.write2Bytes()
++            data += legacyEvapAfslope.write2Bytes()
++            data += fpTimeoutStrt.times(10).roundToInt()
++            return data
++        }
+ 
+         data += hopStartAng.times(ANGLE_DIVIDER).protocolRoundToInt().write2Bytes()
+         data += hopDuratAng.times(ANGLE_DIVIDER).roundToInt().write2Bytes()
+@@ -116,6 +131,17 @@ data class MiscellaneousParamPacket(
+         uartPeriodTms = data.get1Byte() * 10
+         ignCutoff = data.get1Byte()
+         ignCutoffThrd = data.get2BytesSigned()
++        if (legacy48) {
++            legacyHopStartCogs = data.get1Byte()
++            legacyHopDuratCogs = data.get1Byte()
++            flpmpFlags = data.get1Byte()
++            legacyEvapAfbegin = data.get2Bytes()
++            legacyEvapAfslope = data.get2Bytes()
++            evapAfbegin = legacyEvapAfbegin * 32
++            evapAfslope = legacyEvapAfslope.toFloat().div(1048576.0f).div(32)
++            fpTimeoutStrt = data.get1Byte().toFloat() / 10
++            return this
++        }
+         hopStartAng = data.get2BytesSigned().toFloat() / ANGLE_DIVIDER
+         hopDuratAng = data.get2Bytes().toFloat() / ANGLE_DIVIDER
+         flpmpFlags = data.get1Byte()
+diff --git a/app/src/main/java/org/secu3/android/models/packets/out/params/SecurityParamPacket.kt b/app/src/main/java/org/secu3/android/models/packets/out/params/SecurityParamPacket.kt
+index b68ab167..91166346 100644
+--- a/app/src/main/java/org/secu3/android/models/packets/out/params/SecurityParamPacket.kt
++++ b/app/src/main/java/org/secu3/android/models/packets/out/params/SecurityParamPacket.kt
+@@ -107,6 +107,7 @@ data class SecurityParamPacket(
+ 
+         data += iButton0
+         data += iButton1
++        if (legacy48) return data
+ 
+         data += btType
+ 
+@@ -152,6 +153,7 @@ data class SecurityParamPacket(
+             iButton1 += data.get1Byte()
+         }
+ 
++        if (legacy48) return this
+         btType = data.get1Byte()
+ 
+         data.setUnhandledParams()
+diff --git a/app/src/main/java/org/secu3/android/models/packets/out/params/StarterParamPacket.kt b/app/src/main/java/org/secu3/android/models/packets/out/params/StarterParamPacket.kt
+index 8f87c427..86385b3a 100644
+--- a/app/src/main/java/org/secu3/android/models/packets/out/params/StarterParamPacket.kt
++++ b/app/src/main/java/org/secu3/android/models/packets/out/params/StarterParamPacket.kt
+@@ -70,6 +70,10 @@ data class StarterParamPacket(
+         injPrimeCold = data.get2Bytes().toFloat() * discrete / 1000f
+         injPrimeHot = data.get2Bytes().toFloat() * discrete / 1000f
+         injPrimeDelay = data.get1Byte().toFloat() / 10
++        if (legacy48) {
++            injFloodclearTps = data.get1Byte().toFloat() / 2f
++            return this
++        }
+         injFloodclearTps = data.get2Bytes().toFloat() / TPS_MULTIPLIER
+         injAftStrokes1 = data.get1Byte() * 4
+         stblStrCnt = data.get1Byte()
+@@ -91,6 +95,10 @@ data class StarterParamPacket(
+         data += injPrimeCold.times(1000).div(discrete).roundToInt().write2Bytes()
+         data += injPrimeHot.times(1000).div(discrete).roundToInt().write2Bytes()
+         data += injPrimeDelay.times(10).roundToInt()
++        if (legacy48) {
++            data += injFloodclearTps.times(2f).roundToInt().coerceIn(0, 255)
++            return data
++        }
+         data += injFloodclearTps.times(TPS_MULTIPLIER).roundToInt().write2Bytes()
+         data += injAftStrokes1.div(4f).protocolRoundToInt()
+         data += stblStrCnt
+diff --git a/app/src/main/java/org/secu3/android/models/packets/out/params/UniOutParamPacket.kt b/app/src/main/java/org/secu3/android/models/packets/out/params/UniOutParamPacket.kt
+index d8e6f69d..2bb418b8 100644
+--- a/app/src/main/java/org/secu3/android/models/packets/out/params/UniOutParamPacket.kt
++++ b/app/src/main/java/org/secu3/android/models/packets/out/params/UniOutParamPacket.kt
+@@ -115,6 +115,11 @@ data class UniOutParamPacket(
+         data += rawOutput3OnThrd2.write2Bytes()
+         data += rawOutput3OffThrd2.write2Bytes()
+ 
++        if (legacy48) {
++            data += logicFunction_1_2
++            return data
++        }
++
+         data += rawOutput4Flags
+         data += output4Condition1
+         data += output4Condition2
+@@ -666,6 +671,11 @@ data class UniOutParamPacket(
+         rawOutput3OnThrd2 = data.get2Bytes().signedIfNeeded(output3Condition2)
+         rawOutput3OffThrd2 = data.get2Bytes().signedIfNeeded(output3Condition2)
+ 
++        if (legacy48) {
++            logicFunction_1_2 = data.get1Byte()
++            return this
++        }
++
+         rawOutput4Flags = data.get1Byte()
+         output4Condition1 = data.get1Byte()
+         output4Condition2 = data.get1Byte()
+diff --git a/app/src/test/java/org/secu3/android/connection/Firmware48ProtocolTest.kt b/app/src/test/java/org/secu3/android/connection/Firmware48ProtocolTest.kt
+new file mode 100644
+index 00000000..3d76fbfb
+--- /dev/null
++++ b/app/src/test/java/org/secu3/android/connection/Firmware48ProtocolTest.kt
+@@ -0,0 +1,148 @@
++package org.secu3.android.connection
++
++import org.junit.Assert.assertArrayEquals
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import org.secu3.android.models.RawPacket
++import org.secu3.android.models.packets.base.OutputPacket
++import org.secu3.android.models.packets.input.CheckEngineErrorsPacket
++import org.secu3.android.models.packets.input.FirmwareInfoPacket
++import org.secu3.android.models.packets.input.SensorsPacket
++import org.secu3.android.models.packets.out.params.AdcCorrectionsParamPacket
++import org.secu3.android.models.packets.out.params.AnglesParamPacket
++import org.secu3.android.models.packets.out.params.CarburParamPacket
++import org.secu3.android.models.packets.out.params.CkpsParamPacket
++import org.secu3.android.models.packets.out.params.FunSetParamPacket
++import org.secu3.android.models.packets.out.params.IdlingParamPacket
++import org.secu3.android.models.packets.out.params.KnockParamPacket
++import org.secu3.android.models.packets.out.params.MiscellaneousParamPacket
++import org.secu3.android.models.packets.out.params.SecurityParamPacket
++import org.secu3.android.models.packets.out.params.StarterParamPacket
++import org.secu3.android.models.packets.out.params.UniOutParamPacket
++
++/**
++ * Firmware 4.8 (release-v4.8, binary UART): no packet checksum and shorter parameter packets.
++ * Expected sizes come from the build_i8h/build_i16h sequences in that firmware's uart.c.
++ */
++class Firmware48ProtocolTest {
++
++    private fun legacyFirmwareInfoFrame(): IntArray {
++        val signature = "SECU-3T 4.8 test firmware".padEnd(48, '.').map { it.code }
++        val options = listOf(0x00, 0x00, 0x02, 0x10)
++        val version = 0x48
++        return (listOf(0x40, 'y'.code) + signature + options + version + 0x0D).toIntArray()
++    }
++
++    @Test
++    fun legacyFirmwareInfoWithoutChecksumSwitchesReceiverToLegacyMode() {
++        var detected = 0
++        val receiver = PacketReceiver { detected++ }
++        var frame: IntArray? = null
++        legacyFirmwareInfoFrame().forEach { byte -> receiver.receive(byte)?.let { frame = it } }
++
++        assertTrue(receiver.isLegacy)
++        assertEquals(1, detected)
++        val packet = RawPacket(requireNotNull(frame)).parse(legacy = true) as FirmwareInfoPacket
++        assertEquals(48, packet.tag.length)
++        assertEquals(4, packet.version[1])
++        assertEquals(8, packet.version[0])
++    }
++
++    @Test
++    fun legacyReceiverAcceptsFramesWithoutChecksumAndModernReceiverStillRejectsThem() {
++        val legacy = PacketReceiver()
++        legacyFirmwareInfoFrame().forEach { legacy.receive(it) }
++        // 4.8 CE-errors frame: descriptor + 2 payload bytes, no checksum
++        val ceFrame = intArrayOf(0x40, 'v'.code, 0x00, 0x05, 0x0D)
++        val received = ceFrame.mapNotNull { legacy.receive(it) }.single()
++        val packet = RawPacket(received).parse(legacy = true) as CheckEngineErrorsPacket
++        assertEquals(5, packet.errors)
++
++        val modern = PacketReceiver()
++        assertNull(ceFrame.mapNotNull { modern.receive(it) }.firstOrNull())
++        assertFalse(modern.isLegacy)
++    }
++
++    @Test
++    fun modernFirmwareInfoWithValidChecksumDoesNotEnableLegacyMode() {
++        val payload = ("S".repeat(52).map { it.code } + listOf(0, 0, 0, 0) + 0x50).toIntArray()
++        // The checksum covers everything after '@', descriptor included.
++        val sum = PacketReceiver.calculateChecksum(intArrayOf('y'.code) + payload)
++        val frame = intArrayOf(0x40, 'y'.code) + payload + intArrayOf(sum[1], sum[0]) + 0x0D
++        val receiver = PacketReceiver()
++        val result = frame.mapNotNull { receiver.receive(it) }
++        assertEquals(1, result.size)
++        assertFalse(receiver.isLegacy)
++        val packet = RawPacket(result.single()).parse() as FirmwareInfoPacket
++        assertEquals(52, packet.tag.length)
++    }
++
++    @Test
++    fun legacySensorPacketIsParsedWithNarrowTpsAndErrorFields() {
++        val payload = mutableListOf<Int>()
++        fun b(v: Int) { payload += v and 0xFF }
++        fun w(v: Int) { b(v shr 8); b(v) }
++        w(800); w(6400); w(5000); w(360); w(320); w(0); w(0x7FFF)   // rpm, map, voltage, temp, angle, knock, knock retard
++        b(1); w(0)                                                  // airflow, flags
++        b(20)                                                       // TPS, 1 byte, value * 2
++        w(0); w(0); w(0x0005)                                       // ADD_I1, ADD_I2, CE errors (2 bytes)
++        b(0); b(0); w(0); b(0); b(0); b(0); w(0)                    // choke, gas dose, speed, distance(3), fuel flow
++        w(0x7FFF)                                                   // air temperature (not used)
++        repeat(7) { w(0x7FFF) }                                     // angle corrections
++        w(0); w(0); w(0); w(0); w(0); w(0); w(0); w(6400); w(0)     // lambda, inj PW, TPS dot, MAP2, TMP2, AFR, load, baro, inj timing
++        b(255)                                                      // rigidity
++        assertEquals(68, payload.size)
++
++        val frame = (listOf(0x40, 'q'.code) + payload + listOf(0, 0)).toIntArray()
++        val packet = RawPacket(frame).parse(legacy = true) as SensorsPacket
++        assertEquals(800, packet.rpm)
++        assertEquals(10f, packet.tps, 0.001f)
++        assertEquals(5, packet.ecuErrors)
++    }
++
++    @Test
++    fun legacyParameterPacketsHaveTheFirmware48WireSize() {
++        fun size(packet: OutputPacket) = packet.pack().size - 1   // minus descriptor
++
++        assertEquals(11, size(AnglesParamPacket().apply { legacy48 = true }))
++        assertEquals(21, size(CarburParamPacket().apply { legacy48 = true }))
++        assertEquals(21, size(FunSetParamPacket().apply { legacy48 = true }))
++        assertEquals(13, size(StarterParamPacket().apply { legacy48 = true }))
++        assertEquals(28, size(IdlingParamPacket().apply { legacy48 = true }))
++        assertEquals(14, size(MiscellaneousParamPacket().apply { legacy48 = true }))
++        assertEquals(16, size(KnockParamPacket().apply { legacy48 = true }))
++        assertEquals(10, size(CkpsParamPacket().apply { legacy48 = true }))
++        assertEquals(48, size(AdcCorrectionsParamPacket().apply { legacy48 = true }))
++        assertEquals(34, size(UniOutParamPacket().apply { legacy48 = true }))
++        assertEquals(
++            15,
++            size(SecurityParamPacket(iButton0 = List(6) { 0 }, iButton1 = List(6) { 0 }).apply { legacy48 = true }),
++        )
++    }
++
++    @Test
++    fun modernParameterPacketsKeepTheirLongerLayout() {
++        assertTrue(AnglesParamPacket().pack().size > 12)
++        assertTrue(StarterParamPacket().pack().size > 14)
++        assertTrue(AdcCorrectionsParamPacket().pack().size > 49)
++    }
++
++    @Test
++    fun legacyAnglesRoundTripKeepsValues() {
++        val source = AnglesParamPacket().apply {
++            legacy48 = true
++            maxAngle = 40f; minAngle = -4f; angleCorrection = 2f
++            angleDecSpeed = 1f; angleIncSpeed = 1f; zeroAdvAngle = 1
++        }
++        val wire = source.pack()
++        val parsed = AnglesParamPacket().apply { legacy48 = true }
++            .parse(intArrayOf(0x40, AnglesParamPacket.DESCRIPTOR.code) + wire.drop(1)) as AnglesParamPacket
++        assertEquals(40f, parsed.maxAngle, 0.05f)
++        assertEquals(-4f, parsed.minAngle, 0.05f)
++        assertEquals(1, parsed.zeroAdvAngle)
++        assertArrayEquals(wire, parsed.pack())
++    }
++}
