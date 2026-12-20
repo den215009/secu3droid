@@ -31,8 +31,24 @@ jobs:
         run: ./gradlew test --no-daemon
         continue-on-error: true
 
+      - name: Lint (checks for APIs missing on Android 8.1; does not block the APK)
+        run: ./gradlew lintDebug --no-daemon
+        continue-on-error: true
+
       - name: Build debug APK
         run: ./gradlew assembleDebug --no-daemon
+
+      - name: Inspect APK (diagnostics, does not block)
+        continue-on-error: true
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          APK=$(ls app/build/outputs/apk/debug/*.apk | head -1)
+          echo "== $APK =="; ls -l "$APK"
+          echo "== badging =="; "$BT/aapt2" dump badging "$APK" | grep -E "^(package|sdkVersion|targetSdkVersion|native-code)" || true
+          echo "== signature =="; "$BT/apksigner" verify -v --print-certs "$APK" 2>&1 | head -12 || true
+          echo "== dex headers =="
+          mkdir -p /tmp/apkx && unzip -o -q "$APK" 'classes*.dex' -d /tmp/apkx
+          for f in /tmp/apkx/classes*.dex; do echo "$(basename "$f"): $(head -c 8 "$f" | od -An -c | tr -s ' ')"; done
 
       - uses: actions/upload-artifact@v4
         with:
@@ -44,4 +60,11 @@ jobs:
         with:
           name: test-reports
           path: app/build/reports/tests/
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lint-report
+          path: app/build/reports/lint-results-debug.html
           if-no-files-found: ignore
