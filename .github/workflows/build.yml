@@ -41,10 +41,14 @@ jobs:
       - name: Re-sign APK with v1 + v2 signatures (needed by some head-unit ROMs)
         run: |
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          KS="$RUNNER_TEMP/debug-sign.jks"
+          keytool -genkeypair -keystore "$KS" -storepass android -keypass android \
+            -alias debugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
           cd app/build/outputs/apk/debug
           "$BT/apksigner" sign \
-            --ks "$HOME/.android/debug.keystore" --ks-pass pass:android \
-            --key-pass pass:android --ks-key-alias androiddebugkey \
+            --ks "$KS" --ks-pass pass:android \
+            --key-pass pass:android --ks-key-alias debugkey \
             --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled false \
             --out app-debug-v1v2.apk app-debug.apk
           ls -l *.apk
