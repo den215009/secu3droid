@@ -49,6 +49,7 @@ jobs:
           "$BT/apksigner" sign \
             --ks "$KS" --ks-pass pass:android \
             --key-pass pass:android --ks-key-alias debugkey \
+            --min-sdk-version 21 \
             --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled false \
             --out app-debug-v1v2.apk app-debug.apk
           ls -l *.apk
@@ -60,7 +61,7 @@ jobs:
           for APK in app/build/outputs/apk/debug/*.apk; do
             echo "== $APK =="; ls -l "$APK"
             "$BT/aapt2" dump badging "$APK" | grep -iE "^(package|sdkVersion|minSdkVersion|targetSdkVersion)" || true
-            "$BT/apksigner" verify -v "$APK" 2>&1 | grep -E "Verifies|Verified using v[12] " || true
+            "$BT/apksigner" verify -v --min-sdk-version 21 "$APK" 2>&1 | grep -E "Verifies|Verified using v[12] " || true
           done
 
       - uses: actions/upload-artifact@v4
